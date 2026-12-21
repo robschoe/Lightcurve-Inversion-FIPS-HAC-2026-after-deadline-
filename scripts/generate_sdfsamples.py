@@ -1,3 +1,8 @@
+"""Sample query points and truncated signed distances (TAU = 0.1) for every shape of the dataset.
+
+Each sample gets four sets of 32768 points; fix_sdf.py checks them and split_sdf.py splits them into
+sets of 8192 points."""
+
 import os
 
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -15,7 +20,7 @@ from lightcurve_fips.training.utils import parse_radius_from_stl
 from lightcurve_fips.data.generatedata import (sample_multiple_sdf_sets_from_loaded_mesh2, load_normalized_mesh)
 
 def generate_sdf_for_sample(task):
-    """Generate missing SDF point sets for one dataset sample."""
+    """Generate the missing SDF point sets for one dataset sample."""
 
     folder, missing_sets, n_points, tau = task
 
@@ -35,10 +40,11 @@ def generate_sdf_for_sample(task):
         elif original_stls:
             stl_path = original_stls[0]
         else:
-            return {"status": "skipped", "folder": str(folder), "reason": "Keine STL-Datei gefunden"}
+            return {"status": "skipped", "folder": str(folder), "reason": "No STL file found"}
 
         radius = parse_radius_from_stl(stl_path)
 
+        #Expected normalization: x_norm = x / radius, y_norm = y / radius, z_norm = z.
         mesh = load_normalized_mesh(stl_path, radius)
 
         if mesh.is_empty:
@@ -70,7 +76,7 @@ def generate_sdf_for_sample(task):
             points_path = folder / f"points_{n_points}_{k}.npy"
             sdf_path = folder / f"sdf_{n_points}_{k}.npy"
 
-            #Write temporary files first to avoid incomplete output files.
+            #Write temporary files first to avoid incomplete output files if a process crashes.
             points_tmp = folder / f".points_{n_points}_{k}.tmp.npy"
             sdf_tmp = folder / f".sdf_{n_points}_{k}.tmp.npy"
 
@@ -93,7 +99,7 @@ def generate_sdf_for_sample(task):
             "reason": repr(exc),
         }
 
-n_points=8192
+n_points=8192*4
 n_sets=4
 tau=0.1
 
@@ -101,25 +107,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATASET_DIR = PROJECT_ROOT / "data" / "dataset"
 DATASET_DIR.mkdir(parents=True, exist_ok=True)
 
-N_WORKERS = 8
+N_WORKERS = 56
 
 def collect_tasks():
-    """Collect samples with missing point/SDF file pairs."""
+    """Collect the samples with missing point/SDF file pairs."""
 
     tasks = []
-
     for x in range(155):
         root = DATASET_DIR/f"batch{1+x}"
 
         if not root.exists():
             print(f"Batch does not exist: {root}")
             continue
-
         samples = sorted([
-            path
-            for path in root.rglob("sample*")
-            if path.is_dir()
-            and list(path.glob("asteroid*.stl"))
+            p for p in root.rglob("sample*")
+            if p.is_dir() and list(p.glob("asteroid*.stl"))
         ])
 
         print("Found samples:", len(samples))
@@ -193,11 +195,9 @@ if __name__ == "__main__":
                     )
 
         except KeyboardInterrupt:
-            print(
-                "\nInterrupt received — terminating workers ..."
-            )
+            print("\nInterrupt received – terminating workers ...")
 
-            #Explicitly terminate active worker processes.
+            #Explicitly terminate active worker processes (_processes is an internal attribute).
             for process in executor._processes.values():
                 process.terminate()
 
@@ -206,11 +206,7 @@ if __name__ == "__main__":
 
                 #Force-kill workers that did not terminate cleanly.
                 if process.is_alive():
-                    print(
-                        f"Worker {process.pid} did not respond; "
-                        "killing it."
-                    )
-
+                    print(f"Worker {process.pid} did not respond; killing it.")
                     process.kill()
                     process.join()
 

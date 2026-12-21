@@ -24,18 +24,19 @@ CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 
 DATASET_DIR = PROJECT_ROOT / "data" / "secretasteroids"
 
+STRETCH = True   # True, falls auf HAC 1-3 mit --enforce-convention besser
+ASTEROID = 3
+#The radius of the object that is to be reconstructed.
+RADIUS = 0.88
+PATH_TO_BINARY_LC = DATASET_DIR / "lightcurves" / f"Asteroid{ASTEROID:02d}_lightcurve_binary_blender.txt"      # Z. 37
+PATH_TO_INTENSITY_LC = DATASET_DIR / "lightcurves" / f"Asteroid{ASTEROID:02d}_lightcurve_intensity_blender.txt" # Z. 38
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 #Load trained model.
-checkpoint = torch.load(CHECKPOINT_DIR/"final_model.pth", map_location=device)
+checkpoint = torch.load(CHECKPOINT_DIR/"best_by_voxel_score_G_blender.pth", map_location=device)
 
 R_max = checkpoint["R_max"]
-
-#The radius of the object that is to be reconstructed.
-RADIUS=	1.475
-
-PATH_TO_BINARY_LC = DATASET_DIR / "lightcurves" / "Asteroid04_lightcurve_binary_blender.txt"
-PATH_TO_INTENSITY_LC = DATASET_DIR / "lightcurves" / "Asteroid04_lightcurve_intensity_blender.txt"
 
 OUTPUT_STL = DATASET_DIR / "reconstructions"
 
@@ -48,11 +49,8 @@ model = LightcurveSDFNet(
     num_freqs=checkpoint["num_freqs"],
 ).to(device)
 
-model.load_state_dict(checkpoint["model_state_dict"])
+model.load_state_dict({k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in checkpoint["model_state_dict"].items()})
 model.eval()
-
-optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
-optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
 #Load binary and intensity lightcurves.
 lc_bin = load_lightcurve(PATH_TO_BINARY_LC)
@@ -78,13 +76,88 @@ sdf = reconstruct_sdf(
 #Extract the SDF zero level set and export it as STL.
 mesh = sdf_to_stl(
     sdf=sdf,
-    out_path=OUTPUT_STL / "ASTEROID_RECONSTRUCTION.stl",
+    out_path=OUTPUT_STL / f"asteroid{ASTEROID:02d}_F_blender{'_stretched' if STRETCH else ''}.stl",
     radius=RADIUS,
     grid_extent=1.1,
 )
 
+def enforce_mesh_coordinate_convention(mesh, target_radius):
+    if mesh is None:
+        raise ValueError("Cannot normalize an empty mesh.")
+
+    if len(mesh.vertices) == 0:
+        raise ValueError("Cannot normalize a mesh without vertices.")
+
+    if not np.isfinite(target_radius) or target_radius <= 0:
+        raise ValueError(
+            f"target_radius must be finite and positive, got {target_radius}."
+        )
+
+    mesh = mesh.copy()
+    vertices = mesh.vertices.copy()
+
+    # Scale x/y so that the largest radial distance equals target_radius.
+    radial_distances = np.linalg.norm(
+        vertices[:, :2],
+        axis=1,
+    )
+
+    current_radius = float(radial_distances.max())
+
+    if current_radius <= 1e-12:
+        raise ValueError(
+            "Cannot normalize x/y coordinates because mesh radius is zero."
+        )
+
+    xy_scale = target_radius / current_radius
+    vertices[:, :2] *= xy_scale
+
+    # Center and scale z so that the mesh spans exactly [-1, 1].
+    z_min = float(vertices[:, 2].min())
+    z_max = float(vertices[:, 2].max())
+    z_height = z_max - z_min
+
+    if z_height <= 1e-12:
+        raise ValueError(
+            "Cannot normalize z coordinates because mesh height is zero."
+        )
+
+    z_center = 0.5 * (z_min + z_max)
+
+    vertices[:, 2] = (
+        (vertices[:, 2] - z_center)
+        * (2.0 / z_height)
+    )
+
+    mesh.vertices = vertices
+
+    # Repair normals after geometric transformations.
+    trimesh.repair.fix_normals(
+        mesh,
+        multibody=True,
+    )
+
+    return mesh
+
 if mesh is None:
     print("No valid mesh could be extracted because the SDF does not cross zero.")
 else:
+    print(f"raw r_max/R: {np.linalg.norm(mesh.vertices[:, :2], axis=1).max() / RADIUS:.3f}, "
+        f"raw half height: {np.ptp(mesh.vertices[:, 2]) / 2:.3f}")
+    if STRETCH:
+        mesh = enforce_mesh_coordinate_convention(mesh, target_radius=RADIUS)
+
+    mesh.export(OUTPUT_STL / f"asteroid{ASTEROID:02d}_F_blender{'_stretched' if STRETCH else ''}.stl")
+
+    final_radius = np.linalg.norm(
+        mesh.vertices[:, :2],
+        axis=1,
+    ).max()
+
+    z_min = mesh.vertices[:, 2].min()
+    z_max = mesh.vertices[:, 2].max()
+
+    print(f"Final radius: {final_radius:.12f}")
+    print(f"Final z range: [{z_min:.12f}, {z_max:.12f}]")
     print(f"Watertight: {mesh.is_watertight}")
     print(f"Faces: {len(mesh.faces)}")

@@ -1,20 +1,20 @@
 import inspect
-import numpy as np
 import trimesh
+import meshio
 import pymeshfix
 from scipy.ndimage import binary_erosion, distance_transform_edt
 from pathlib import Path
 import re
-import tempfile
 import numpy as np
 import torch
-import meshio
 
 from lightcurve_fips.data.lightcurves import load_lightcurve
 from lightcurve_fips.training.utils import reconstruct_sdf, sdf_to_stl
 
 
 def load_mesh(path):
+    """Load a mesh, remove duplicate and degenerate faces and unused vertices and fix its normals."""
+
     mesh = trimesh.load(path, force="mesh")
 
     if isinstance(mesh, trimesh.Scene):
@@ -34,11 +34,11 @@ def load_mesh(path):
     elif hasattr(mesh, "remove_degenerate_faces"):
         mesh.remove_degenerate_faces()
 
-    #Remove unreferenced vertices.
+    #Remove unused vertices.
     if hasattr(mesh, "remove_unreferenced_vertices"):
         mesh.remove_unreferenced_vertices()
 
-    #Repair normals and face orientation when possible.
+    #Fix the normals where possible.
     try:
         mesh.fix_normals()
     except Exception:
@@ -48,7 +48,7 @@ def load_mesh(path):
 
 
 def normalize_mesh_to_unit_box(mesh, per_axis=False):
-    """Center a mesh and normalize its size to a unit box."""
+    """Center a mesh and scale it into the unit box, uniformly or per axis."""
 
     mesh = mesh.copy()
 
@@ -74,7 +74,7 @@ def normalize_mesh_to_unit_box(mesh, per_axis=False):
 
 
 def contains_points_chunked(mesh, points, chunk_size=200_000):
-    """Test whether points lie inside a mesh."""
+    """Test in chunks which points lie inside the mesh."""
 
     inside = np.zeros(len(points), dtype=bool)
 
@@ -86,6 +86,9 @@ def contains_points_chunked(mesh, points, chunk_size=200_000):
 
 
 def voxelize_by_contains(mesh, resolution=128):
+    """Return a boolean voxel grid, True where the voxel center lies inside the mesh, and the voxel centers per axis."""
+
+    #Voxel centers in [-0.5, 0.5]^3.
     lin = np.linspace(
         -0.5 + 0.5 / resolution,
          0.5 - 0.5 / resolution,
@@ -103,7 +106,7 @@ def voxelize_by_contains(mesh, resolution=128):
 
 
 def voxel_similarity(A, B):
-    """Compute overlap metrics between two voxel volumes."""
+    """Return the voxel score (Dice) of two voxel grids with the voxel counts."""
 
     A = A.astype(bool)
     B = B.astype(bool)
@@ -132,8 +135,8 @@ def voxel_similarity(A, B):
 
 
 def voxel_centers_from_mask(mask, lin):
-    """Return the center coordinates of all occupied voxels."""
-    
+    """Return the coordinates of the occupied voxel centers."""
+
     idx = np.argwhere(mask)
 
     if len(idx) == 0:
@@ -149,6 +152,8 @@ def voxel_centers_from_mask(mask, lin):
 
 
 def normalize(v):
+    """Return the vector divided by its norm."""
+
     v = np.asarray(v, dtype=float)
     n = np.linalg.norm(v)
     if n == 0:
@@ -157,6 +162,8 @@ def normalize(v):
 
 
 def projection_basis(view_dir):
+    """Return two orthonormal axes u, v perpendicular to the viewing direction."""
+
     view_dir = normalize(view_dir)
 
     up = np.array([0.0, 0.0, 1.0])
@@ -173,17 +180,20 @@ def projection_basis(view_dir):
     return u, v
 
 def voxelize_by_trimesh_fill(mesh, resolution=128):
-    """Voxelize a normalized mesh and fill its interior."""
+    """Voxelize a mesh in [-0.5, 0.5]^3 with trimesh (surface, then fill) into a boolean grid."""
 
     pitch = 1.0 / resolution
 
+    #Voxelize the surface.
     voxel_grid = mesh.voxelized(pitch)
 
+    #Fill the interior if possible.
     try:
         voxel_grid = voxel_grid.fill()
-    except Exception as exc:
-        print("Warning: voxel_grid.fill() failed:", exc)
+    except Exception as e:
+        print("Warning: voxel_grid.fill() failed:", e)
 
+    #Centers of the occupied voxels.
     points = voxel_grid.points
 
     voxels = np.zeros((resolution, resolution, resolution), dtype=bool)
@@ -196,6 +206,7 @@ def voxelize_by_trimesh_fill(mesh, resolution=128):
         )
         return voxels, lin
 
+    #Map the points onto the [-0.5, 0.5]^3 grid.
     idx = np.floor((points + 0.5) * resolution).astype(int)
 
     valid = (
@@ -217,11 +228,13 @@ def voxelize_by_trimesh_fill(mesh, resolution=128):
     return voxels, lin
 
 def project_points_to_mask(points_A, points_B, view_dir, image_res=256):
-    """Project two 3D point sets into binary masks from one view direction."""
+    """Project two point sets along view_dir into the same image as binary masks."""
 
     u, v = projection_basis(view_dir)
 
     def project(points):
+        """Return the coordinates of the points in the image plane."""
+
         px = points @ u
         py = points @ v
         return np.column_stack([px, py])
@@ -240,6 +253,7 @@ def project_points_to_mask(points_A, points_B, view_dir, image_res=256):
     min_xy = all_proj.min(axis=0)
     max_xy = all_proj.max(axis=0)
 
+    #Small margin, so that the projection does not touch the image border.
     extent = max_xy - min_xy
     extent[extent == 0] = 1.0
     margin = 0.05 * extent
@@ -248,6 +262,8 @@ def project_points_to_mask(points_A, points_B, view_dir, image_res=256):
     max_xy += margin
 
     def rasterize(proj):
+        """Rasterize projected points into a binary mask."""
+
         mask = np.zeros((image_res, image_res), dtype=bool)
 
         if len(proj) == 0:
@@ -271,7 +287,7 @@ def project_points_to_mask(points_A, points_B, view_dir, image_res=256):
 
 
 def boundary_from_mask(mask):
-    """Extract boundary pixels from a binary mask."""
+    """Return the boundary pixels of a binary mask."""
 
     if not np.any(mask):
         return np.zeros_like(mask, dtype=bool)
@@ -283,7 +299,7 @@ def boundary_from_mask(mask):
 
 
 def symmetric_boundary_distance(mask_A, mask_B):
-    """Compute the symmetric Chamfer distance between two mask boundaries."""
+    """Return the symmetric chamfer distance between the boundaries of two masks and the derived similarity."""
 
     boundary_A = boundary_from_mask(mask_A)
     boundary_B = boundary_from_mask(mask_B)
@@ -291,6 +307,7 @@ def symmetric_boundary_distance(mask_A, mask_B):
     if not np.any(boundary_A) or not np.any(boundary_B):
         return np.nan
 
+    #Distance of each pixel to the nearest boundary pixel of B and of A.
     dist_to_B = distance_transform_edt(~boundary_B)
     dist_to_A = distance_transform_edt(~boundary_A)
 
@@ -299,6 +316,7 @@ def symmetric_boundary_distance(mask_A, mask_B):
 
     chamfer = 0.5 * (d_A_to_B + d_B_to_A)
 
+    #Normalize by the image diagonal.
     diag = np.sqrt(mask_A.shape[0] ** 2 + mask_A.shape[1] ** 2)
     chamfer_norm = chamfer / diag
 
@@ -310,7 +328,7 @@ def symmetric_boundary_distance(mask_A, mask_B):
 
 
 def default_view_directions():
-    """Return normalized axis-aligned and diagonal view directions."""
+    """Return the 13 viewing directions along the symmetry axes of a cube."""
 
     dirs = [
         [1, 0, 0],
@@ -335,7 +353,7 @@ def default_view_directions():
 
 
 def side_view_measure(A, B, lin, image_res=256, view_dirs=None):
-    """Compare projected voxel silhouettes from multiple view directions."""
+    """Compare the projections of two voxel grids along several viewing directions."""
 
     if view_dirs is None:
         view_dirs = default_view_directions()
@@ -382,21 +400,25 @@ def side_view_measure(A, B, lin, image_res=256, view_dirs=None):
     }
 
 def _is_verts_array(a):
-    """Return True if the input looks like a vertex coordinate array."""
+    """Check whether an array looks like an (N, 3) vertex array."""
+
     if not isinstance(a, (list, tuple, np.ndarray)):
         return False
     arr = np.asarray(a)
     return arr.ndim == 2 and arr.shape[1] in (3, 4) and np.issubdtype(arr.dtype, np.floating)
 
 def _is_faces_array(a):
-    """Return True if the input looks like a triangle or quad face array."""
+    """Check whether an array looks like an (M, 3) face array."""
+
     if not isinstance(a, (list, tuple, np.ndarray)):
         return False
     arr = np.asarray(a)
     return arr.ndim == 2 and arr.shape[1] in (3, 4) and np.issubdtype(arr.dtype, np.integer)
 
 def _find_vf_in_object(obj):
-    """Search an object and its direct attributes for vertex and face arrays."""
+    #Check the attributes directly.
+    """Find the vertex and face arrays of a MeshFix object."""
+
     candidates_v = {}
     candidates_f = {}
 
@@ -413,6 +435,7 @@ def _find_vf_in_object(obj):
         if _is_faces_array(attr):
             candidates_f[name] = np.asarray(attr)
 
+        #Nested attributes, e.g. obj.mesh.vertices.
         if not candidates_v or not candidates_f:
             if hasattr(attr, "__dict__") or isinstance(attr, object):
                 for subname in dir(attr):
@@ -427,9 +450,11 @@ def _find_vf_in_object(obj):
                     if _is_faces_array(subattr) and subname not in candidates_f:
                         candidates_f[f"{name}.{subname}"] = np.asarray(subattr)
 
+    #Choose the most plausible pair: float vertices and integer faces.
     verts = None
     faces = None
 
+    #Prefer typical names.
     pref_v_names = ["v", "vertices", "vert", "points"]
     pref_f_names = ["f", "faces", "triangles", "cells"]
 
@@ -442,24 +467,29 @@ def _find_vf_in_object(obj):
             faces = candidates_f[n]
             break
 
+    #Fallback: take any.
     if verts is None and candidates_v:
         verts = next(iter(candidates_v.values()))
-
     if faces is None and candidates_f:
         faces = next(iter(candidates_f.values()))
 
     return verts, faces, candidates_v.keys(), candidates_f.keys()
 
 def make_watertight_with_pymeshfix(input_stl, output_stl):
-    """Repair an STL mesh with PyMeshFix and export the result."""
+    """Repair a mesh with PyMeshFix and save it as STL."""
 
     mesh = trimesh.load(input_stl, force="mesh")
     if isinstance(mesh, trimesh.Scene):
         mesh = trimesh.util.concatenate(list(mesh.geometry.values()))
     mesh = mesh.copy()
 
+    print("Before watertight:", mesh.is_watertight)
+    print("Before faces:", len(mesh.faces))
+    print("Before verts:", len(mesh.vertices))
+
     mf = pymeshfix.MeshFix(mesh.vertices.copy(), mesh.faces.copy())
 
+    #Try the possible keyword arguments, otherwise call without arguments.
     sig = inspect.signature(mf.repair)
     candidate_kwargs = {
         "joincomp": True,
@@ -477,18 +507,17 @@ def make_watertight_with_pymeshfix(input_stl, output_stl):
     except TypeError:
         mf.repair()
 
+    #Extract the vertex and face arrays.
     verts, faces, cand_vs, cand_fs = _find_vf_in_object(mf)
 
     if verts is None or faces is None:
-        print("Could not find vertex/face arrays in the MeshFix object.")
-        print("Available vertex candidates:", list(cand_vs))
-        print("Available face candidates:", list(cand_fs))
-        print("dir(meshfix):", dir(mf))
+        print("Could not find vertex and face arrays in the MeshFix object.")
+        print("Available candidates (verts):", list(cand_vs))
+        print("Available candidates (faces):", list(cand_fs))
+        print("Dir(meshfix):", dir(mf))
+        raise RuntimeError("MeshFix repaired the mesh, but its vertex and face arrays could not be extracted.")
 
-        raise RuntimeError(
-            "MeshFix completed, but repaired vertices/faces could not be extracted."
-        )
-
+    #Cast float faces, returned by some APIs, to int.
     faces = np.asarray(faces)
     if not np.issubdtype(faces.dtype, np.integer):
         faces = faces.astype(np.int64)
@@ -501,6 +530,11 @@ def make_watertight_with_pymeshfix(input_stl, output_stl):
     except Exception:
         pass
 
+    print("After watertight:", repaired.is_watertight)
+    print("After faces:", len(repaired.faces))
+    print("After verts:", len(repaired.vertices))
+    print("After volume:", repaired.volume)
+
     repaired.export(output_stl)
     return repaired
 
@@ -511,13 +545,11 @@ def compare_stl_files(
     projection_resolution=256,
     per_axis_normalization=False
 ):
-    """Compare a reconstructed STL mesh against the original STL mesh."""
+    """Compare two STL files in the unit box with the voxel measure and the side-view measure."""
 
-    #Load and clean both stls.
     true_mesh = load_mesh(true_stl)
     recon_mesh = load_mesh(recon_stl)
 
-    #Normalize both meshes.
     true_mesh = normalize_mesh_to_unit_box(
         true_mesh,
         per_axis=per_axis_normalization
@@ -528,15 +560,12 @@ def compare_stl_files(
         per_axis=per_axis_normalization
     )
 
-    #Convert both meshes to voxel volumes.
     A, lin = voxelize_by_trimesh_fill(true_mesh, resolution=voxel_resolution)
 
     B, _ = voxelize_by_trimesh_fill(recon_mesh, resolution=voxel_resolution)
 
-    #Measure overlap between both voxel grids.
     vox_result = voxel_similarity(A, B)
 
-    #Compare projected silhouette boundaries.
     side_result = side_view_measure(
         A,
         B,
@@ -545,6 +574,7 @@ def compare_stl_files(
     )
 
     return vox_result, side_result
+
 
 if __name__ == "__main__":
     root=Path.cwd()
@@ -564,6 +594,7 @@ if __name__ == "__main__":
         per_axis_normalization=False
     )
 
+
 def evaluate_geometry(
     model,
     sample_folders,
@@ -571,10 +602,11 @@ def evaluate_geometry(
     r_max,
     voxel_resolution=64,
     projection_resolution=128,
-    sdf_resolution=32,
+    sdf_resolution=64,
     output_dir=None,
 ):
-    """Reconstruct meshes for validation samples and compare them to ground truth."""
+    """Reconstruct validation samples with the model and compare them with their true shapes."""
+
     if output_dir is None:
         output_dir = Path("validation_reconstructions")
 
@@ -586,32 +618,23 @@ def evaluate_geometry(
 
     voxel_scores = []
     side_scores = []
+    measure1_arr = []
+    measure2_arr = []
     skipped = 0
 
     with torch.no_grad():
         for sample_folder in sample_folders:
             try:
-                #Find the lightcurves and the original stl file.
-                bin_files = sorted(sample_folder.glob("lc_bin*.csv"))
-                intens_files = sorted(sample_folder.glob("lc_intens*.csv"))
-                stl_files = sorted(sample_folder.glob("asteroid*.stl"))
+                csv_path_bin = sorted(sample_folder.glob("lc_bin*.csv"))[0]
+                csv_path_intens = sorted(sample_folder.glob("lc_intens*.csv"))[0]
 
-                if not bin_files or not intens_files or not stl_files:
-                    raise FileNotFoundError(
-                        "Missing binary lightcurve, intensity lightcurve, "
-                        "or ground-truth STL file."
-                    )
+                true_stl = sorted(sample_folder.glob("asteroid*.stl"))[0]
 
-                csv_path_bin = bin_files[0]
-                csv_path_intens = intens_files[0]
-                true_stl = stl_files[0]
-
-                #Load both lightcurves.
                 lc_bin = load_lightcurve(csv_path_bin)
                 lc_intens = load_lightcurve(csv_path_intens)
                 if lc_bin.shape != lc_intens.shape:
                     raise ValueError(
-                        "Binary- und Intensity-Lightcurve haben unterschiedliche Formen: "
+                        "Binary and intensity lightcurves have different shapes: "
                         f"{lc_bin.shape} vs. {lc_intens.shape}"
                     )
                 lc = np.stack([lc_bin, lc_intens], axis=0)
@@ -626,7 +649,6 @@ def evaluate_geometry(
                     device=device
                 )
 
-                #Extract radius of given object out of the unconventionally named csv file.
                 match = re.search(
                     r"radius([0-9]+(?:\.[0-9]+)?)",
                     csv_path_bin.name
@@ -639,18 +661,17 @@ def evaluate_geometry(
 
                 radius_value = float(match.group(1))
 
-                #Normalize radius as expected by the model.
                 radius_model = torch.tensor(
                     [radius_value / r_max],
                     dtype=torch.float32,
                     device=device
                 )
 
-                #Get the sdf reconstruction of the given model fitting to the lightcurves.
                 sdf = reconstruct_sdf(
                     model,
                     lc,
                     radius_model,
+                    grid_extent=1.1,
                     res=sdf_resolution
                 )
 
@@ -658,14 +679,12 @@ def evaluate_geometry(
                     f"{sample_folder.name}_reconstruction.stl"
                 )
 
-                #Convert the sdf set to an stl for further evaluation.
                 recon_mesh = sdf_to_stl(
                     sdf,
                     recon_stl,
-                    radius=radius_value
+                    radius=radius_value,
+                    grid_extent=1.1,
                 )
-
-                recon_mesh = trimesh.load(recon_stl, force="mesh")
 
                 if recon_mesh is None:
                     skipped += 1
@@ -683,7 +702,6 @@ def evaluate_geometry(
 
                     recon_stl = repaired_stl
 
-                #Compare the original with the reconstruction.
                 vox, side = compare_stl_files(
                     true_stl,
                     recon_stl,
@@ -691,6 +709,14 @@ def evaluate_geometry(
                     projection_resolution=projection_resolution,
                     per_axis_normalization=False
                 )
+
+                measure1, measure2 = relative_volume_difference_voxelized(true_stl, recon_stl, pitch=0.05)
+
+                if np.isfinite(measure1):
+                    measure1_arr.append(measure1)
+
+                if np.isfinite(measure2):
+                    measure2_arr.append(measure2)
 
                 voxel_score = vox.get("voxel_score")
                 side_score = side.get("mean_boundary_similarity")
@@ -713,9 +739,19 @@ def evaluate_geometry(
         "side_view_score": float(np.mean(side_scores)) if side_scores else np.nan,
         "n_evaluated": len(voxel_scores),
         "n_skipped": skipped,
+        "real_voxel1": float(np.mean(measure1_arr)) if measure1_arr else np.nan,
+        "real_voxel2": float(np.mean(measure2_arr)) if measure2_arr else np.nan,
     }
 
+def load_as_trimesh(mshfile):
+    """Load a mesh with meshio as trimesh.Trimesh."""
+
+    m = meshio.read(mshfile)
+    return trimesh.Trimesh(vertices=m.points, faces=m.cells_dict["triangle"])
+
 def relative_volume_difference_voxelized(meshname1, meshname2, pitch = 10):
+
+    """Return 1 - IoU and 1 - Dice of two meshes voxelized in their shared bounding box."""
 
     if isinstance(meshname1, (str, Path)):
         A = load_as_trimesh(meshname1)
@@ -727,42 +763,31 @@ def relative_volume_difference_voxelized(meshname1, meshname2, pitch = 10):
     else:
         B = meshname2
 
-    # -------------------------------------------------------
-    # 1. Compute shared bounding box min/max
-    # -------------------------------------------------------
+    #1. Compute the shared bounding box.
     min_bound = np.minimum(A.bounds[0], B.bounds[0])
     max_bound = np.maximum(A.bounds[1], B.bounds[1])
     
-    # -------------------------------------------------------
-    # 2. Append ghost vertices to BOTH meshes
-    #    (no faces = does NOT fill voxels)
-    # -------------------------------------------------------
+    #2. Create small boxes at the minimum and the maximum corner of the shared bounding box.
     bbox1 = trimesh.creation.box(extents=np.array([pitch,pitch,pitch]))
     bbox1.apply_translation(min_bound)
     
     bbox2 = trimesh.creation.box(extents=np.array([pitch,pitch,pitch]))
     bbox2.apply_translation(max_bound)
     
-    # -------------------------------------------------------
-    # 3. Add the SAME bounding box to BOTH meshes
-    # -------------------------------------------------------
+    #3. Add both boxes to both meshes, so that their bounds are equal.
     A_padded = trimesh.util.concatenate([A, bbox1, bbox2])
     B_padded = trimesh.util.concatenate([B, bbox1, bbox2])
     
-    # Now A_padded.bounds == B_padded.bounds
+    #Now A_padded.bounds == B_padded.bounds.
     
-    # -------------------------------------------------------
-    # 3. Voxelize — identical grid size guaranteed
-    # -------------------------------------------------------
+    #4. Voxelize both meshes on the same grid.
     vA = A_padded.voxelized(pitch, method='subdivide').fill()
     vB = B_padded.voxelized(pitch, method='subdivide').fill()
     
     filled_A = vA.matrix.astype(bool)
     filled_B = vB.matrix.astype(bool)
     
-    # -------------------------------------------------------
-    # 4. Volume difference
-    # -------------------------------------------------------
+    #5. Volume differences.
     vol_voxel = pitch**3
     
     vol_D1 = np.sum(np.logical_and(filled_A, np.logical_not(filled_B))) * vol_voxel
@@ -777,8 +802,4 @@ def relative_volume_difference_voxelized(meshname1, meshname2, pitch = 10):
     measure1 = 1 - vol_AandB/vol_AorB
     measure2 = (vol_D1 + vol_D2)/(vol_A + vol_B)
 
-    return measure1, measure2 
-
-def load_as_trimesh(mshfile):
-    m = meshio.read(mshfile)
-    return trimesh.Trimesh(vertices=m.points, faces=m.cells_dict["triangle"])
+    return measure1, measure2
